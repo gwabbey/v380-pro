@@ -20,7 +20,11 @@ namespace V380Decoder.src
         private ushort audioSeq;
         private uint videoSsrc = (uint)new Random().Next();
         private uint audioSsrc = (uint)new Random().Next();
-        private long videoStartTicks;
+        private long sessionStartTicks;
+        private uint lastVideoRts;
+        private long audioStartTicks;
+        private uint audioNextTs;
+        private bool audioStarted;
 
         public event Action OnClose;
 
@@ -48,7 +52,10 @@ namespace V380Decoder.src
 
         void ReadLoop()
         {
-            var sb = new StringBuilder();
+            // Byte-level parser: the client may interleave binary '$' frames (RTCP
+            // receiver reports on ch+1, or RTP) between RTSP text requests. Those
+            // must be consumed by length, never fed to the text request parser.
+            var acc = new List<byte>(4096);
             var buf = new byte[4096];
             try
             {
@@ -56,21 +63,38 @@ namespace V380Decoder.src
                 {
                     int n = ns.Read(buf, 0, buf.Length);
                     if (n <= 0) break;
-                    sb.Append(Encoding.ASCII.GetString(buf, 0, n));
-                    string raw = sb.ToString();
-                    int end;
-                    while ((end = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal)) >= 0)
+                    for (int k = 0; k < n; k++) acc.Add(buf[k]);
+
+                    while (acc.Count > 0)
                     {
-                        string req = raw[..(end + 4)];
-                        raw = raw[(end + 4)..];
+                        if (acc[0] == 0x24)
+                        {
+                            if (acc.Count < 4) break;
+                            int flen = (acc[2] << 8) | acc[3];
+                            if (acc.Count < 4 + flen) break;
+                            // RTCP / client RTP: drain and ignore.
+                            acc.RemoveRange(0, 4 + flen);
+                            continue;
+                        }
+
+                        int end = IndexOfCrLfCrLf(acc);
+                        if (end < 0) break;
+                        string req = Encoding.ASCII.GetString(acc.GetRange(0, end + 4).ToArray());
+                        acc.RemoveRange(0, end + 4);
                         HandleRequest(req);
                     }
-                    sb.Clear();
-                    sb.Append(raw);
+                    if (acc.Count > 65536) acc.Clear(); // runaway garbage guard
                 }
             }
             catch { }
             finally { Close(); }
+        }
+
+        static int IndexOfCrLfCrLf(List<byte> b)
+        {
+            for (int i = 0; i + 3 < b.Count; i++)
+                if (b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10) return i;
+            return -1;
         }
 
         void HandleRequest(string req)
@@ -115,12 +139,16 @@ namespace V380Decoder.src
                     }
 
                 case "PLAY":
-                    Reply(cseq,
-                        "Session: 1",
-                        $"RTP-Info: url={url}/trackID=0;seq={videoSeq},url={url}/trackID=1;seq={audioSeq}");
-                    playing = true;
-                    Console.Error.WriteLine($"[RTSP#{id}] playing");
-                    break;
+                    {
+                        string baseUrl = (url ?? "").TrimEnd('/');
+                        sessionStartTicks = Environment.TickCount64;
+                        Reply(cseq,
+                            "Session: 1",
+                            $"RTP-Info: url={baseUrl}/trackID=0;seq={videoSeq},url={baseUrl}/trackID=1;seq={audioSeq}");
+                        playing = true;
+                        Console.Error.WriteLine($"[RTSP#{id}] playing");
+                        break;
+                    }
 
                 case "TEARDOWN":
                     Reply(cseq, "Session: 1");
@@ -161,11 +189,13 @@ namespace V380Decoder.src
             // wild jumps into the billions and clients reject/DTS-discontinuity-abort
             // the stream. Use real elapsed wall-clock time since this session started
             // playing instead - matches how PCM/RTP clocks are supposed to behave.
-            if (videoStartTicks == 0) videoStartTicks = Environment.TickCount64;
-            uint rts = (uint)((Environment.TickCount64 - videoStartTicks) * 90);
+            uint rts = (uint)((Environment.TickCount64 - sessionStartTicks) * 90);
+            if ((int)(rts - lastVideoRts) < 0) rts = lastVideoRts; // keep monotonic
+            lastVideoRts = rts;
 
             RtspServer.ParseNals(f.Payload, VideoCodec.H264, (nalType, nal) =>
             {
+                if (nal.Length == 0) return;
                 const int mtu = 1400;
                 // Per RFC 6184, the marker bit must be set only on the last packet
                 // of an access unit (the actual VCL slice), not on every NAL. Setting
@@ -185,6 +215,7 @@ namespace V380Decoder.src
 
         void SendH264Fragmented(byte[] nal, uint rts, int mtu, bool isLastNalOfAccessUnit)
         {
+            if (nal.Length == 0) return;
             byte nalHdr = nal[0];
             byte fuInd = (byte)((nalHdr & 0xE0) | 28);
             int offset = 1;
@@ -214,7 +245,22 @@ namespace V380Decoder.src
         {
             if (!playing) return;
 
-            uint rts = (uint)(f.Timestamp * 8);
+            // Same session wall-clock baseline as video, on the 8 kHz audio clock.
+            // After the first chunk the timestamp advances by samples sent (PCMA is
+            // 1 byte/sample); resync forward only if we fall >0.5s behind wall clock.
+            long nowTicks = Environment.TickCount64;
+            uint wall = (uint)((nowTicks - sessionStartTicks) * 8);
+            if (!audioStarted)
+            {
+                audioStarted = true;
+                audioStartTicks = nowTicks;
+                audioNextTs = wall;
+            }
+            else if ((int)(wall - audioNextTs) > 4000)
+            {
+                audioNextTs = wall;
+            }
+            uint rts = audioNextTs;
             const int chunkSize = 160;
             for (int off = 0; off < f.Payload.Length; off += chunkSize)
             {
@@ -222,6 +268,7 @@ namespace V380Decoder.src
                 SendRtp(audioCh, 8, audioSeq++, rts, audioSsrc, f.Payload, off, len, marker: false);
                 rts += (uint)len;
             }
+            audioNextTs = rts;
         }
 
         void SendRtp(byte channel, byte pt, ushort seq, uint ts, uint ssrc,
