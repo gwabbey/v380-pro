@@ -22,6 +22,7 @@ namespace V380Decoder.src
         private uint audioSsrc = (uint)new Random().Next();
         private long sessionStartTicks;
         private uint lastVideoRts;
+        private bool videoStarted;
         private long audioStartTicks;
         private uint audioNextTs;
         private bool audioStarted;
@@ -189,8 +190,20 @@ namespace V380Decoder.src
             // wild jumps into the billions and clients reject/DTS-discontinuity-abort
             // the stream. Use real elapsed wall-clock time since this session started
             // playing instead - matches how PCM/RTP clocks are supposed to behave.
-            uint rts = (uint)((Environment.TickCount64 - sessionStartTicks) * 90);
-            if ((int)(rts - lastVideoRts) < 0) rts = lastVideoRts; // keep monotonic
+            // Fixed per-frame step instead of arrival time: frames arrive in bursts, and
+            // jittery wall-clock stamps gave ffmpeg duplicate DTS / a bogus 40 tbr.
+            // Anchored to the session clock, resynced only on >0.5s drift.
+            int fps = f.FrameRate is >= 1 and <= 60 ? f.FrameRate : 20;
+            uint step = (uint)(90000 / fps);
+            uint wall = (uint)((Environment.TickCount64 - sessionStartTicks) * 90);
+            uint rts;
+            if (!videoStarted) { videoStarted = true; rts = wall; }
+            else
+            {
+                rts = lastVideoRts + step;
+                int drift = (int)(wall - rts);
+                if (drift > 45000 || drift < -45000) rts = Math.Max(wall, lastVideoRts + 1);
+            }
             lastVideoRts = rts;
 
             RtspServer.ParseNals(f.Payload, VideoCodec.H264, (nalType, nal) =>
