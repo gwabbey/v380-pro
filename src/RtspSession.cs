@@ -117,6 +117,7 @@ namespace V380Decoder.src
 
                 case "DESCRIBE":
                     {
+                        server.WaitForParameterSets(4000);
                         string sdp = server.BuildSdp();
                         byte[] body = Encoding.ASCII.GetBytes(sdp);
                         Send($"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\nContent-Length: {body.Length}\r\n\r\n{sdp}");
@@ -125,6 +126,18 @@ namespace V380Decoder.src
 
                 case "SETUP":
                     {
+                        // Only RTP-over-TCP (interleaved) is implemented. Clients that ask
+                        // for UDP first (plain ffmpeg, e.g. HA's HomeKit Bridge) must get
+                        // 461 so they retry over TCP; answering with a TCP transport they
+                        // didn't request makes ffmpeg abort ("Nonmatching transport").
+                        if (!transport.Contains("TCP", StringComparison.OrdinalIgnoreCase)
+                            && !transport.Contains("interleaved", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Console.Error.WriteLine($"[RTSP#{id}] rejecting non-TCP transport: {transport}");
+                            Send($"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n");
+                            break;
+                        }
+
                         bool isAudio = url.Contains("trackID=1");
                         byte ch = (byte)(isAudio ? 2 : 0);
                         var m = System.Text.RegularExpressions.Regex.Match(transport, @"interleaved=(\d+)-(\d+)");

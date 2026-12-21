@@ -135,6 +135,19 @@ namespace V380Decoder.src
             return -1;
         }
 
+        // Lets DESCRIBE wait briefly for the first keyframe so the SDP carries
+        // sprop-parameter-sets; without them ffmpeg can't probe H.264 reliably.
+        public bool WaitForParameterSets(int timeoutMs)
+        {
+            var end = Environment.TickCount64 + timeoutMs;
+            while (true)
+            {
+                lock (sdpLock) { if (cachedSps != null && cachedPps != null) return true; }
+                if (Environment.TickCount64 >= end || !running) return false;
+                Thread.Sleep(50);
+            }
+        }
+
         public string BuildSdp()
         {
             string fmtp = "";
